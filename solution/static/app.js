@@ -105,14 +105,24 @@ function dashboard(archive=false) {
       return `<div class="card record"><div class="row"><strong>№ ${c.id}　${esc(r.people.find(p=>p.applicant).name)}</strong>
       ${badge(c.status)}<button class="push" onclick="detail(${c.id})">${archive?'Получить результат':'Открыть'} ${icon('next')}</button></div>
       <div class="muted">Версия ${r.num}　·　Лиц в заявлении — ${r.people.length}　·　Прибытие ${date(r.arrival)}</div>
-      <div class="deadlines">${limits(r.dates,archive)}</div></div>`;
+      <div class="deadlines">${limits(r.dates,c)}</div></div>`;
     }).join('') || `<div class="card empty"><span class="tile">${icon('folder')}</span><div><b>${archive?'Завершённых заявлений пока нет':'Заявлений в работе пока нет'}</b>
       <div class="muted">${archive?'Здесь будут храниться результаты регистрации.':staff?'Новые заявления появятся здесь после отправки.':'После подачи здесь появится статус заявления.'}</div></div></div>`}
     ${staff?'':`<h2>Как получить услугу</h2><div class="steps">${steps.map(([k,a,b],i)=>`<div class="card"><span class="tile">${icon(k)}</span><small>0${i+1}</small><h3>${a}</h3>${b}</div>`).join('')}</div>`}`);
 }
-function limits(d, closed=false) {
-  return d.map((s,i)=>`<div class="deadline">${icon(i?'pin':'calendar')}<div>${i?'Учёт':'Подготовка'} · ${i?10:5} раб. дн.<b>${date(s)}</b></div>
-    ${!closed && state.today>s?'<span class="tag warm">Срок истёк</span>':''}</div>`).join('');
+function limits(dates, application=null) {
+  const actual = [application?.submittedOn, application?.result?.created?.slice(0,10)];
+  return dates.map((due,i) => {
+    const completed = actual[i];
+    const late = (completed || state.today) > due;
+    const label = i ? 'Учёт · 10 раб. дн.' : 'Подготовка · 5 раб. дн.';
+    const status = completed ? (late ? 'С опозданием' : 'В срок') : (late ? 'Срок истёк' : '');
+    const fact = completed ? (i ? 'Учёт ' : 'Подано ') + date(completed) : '';
+    return `<div class="deadline">${icon(i?'pin':'calendar')}
+      <div>${label}<b>${date(due)}</b>${fact}</div>
+      ${status ? `<span class="tag ${late?'warm':'green'}">${status}</span>` : ''}
+    </div>`;
+  }).join('');
 }
 function docFields(key,title,doc) {
   return `<div class="twocol"><label>${title} · номер<input required id="${key}Num" maxlength="80" value="${esc(doc?.number)}"></label>
@@ -123,11 +133,31 @@ document.addEventListener('change', e => {
   const input = e.target;
   if (input.type !== 'file') return;
   const label = input.previousElementSibling;
+  const empty = input.files[0]?.size === 0;
+  input.setCustomValidity(empty ? 'Пустой файл (0 байт). Выберите другой файл.' : '');
+  if (empty) {
+    label.textContent = 'Пустой файл (0 байт)';
+    label.parentElement.classList.remove('filled');
+    warn(input.validationMessage);
+    return;
+  }
+  $('error').hidden = true;
   label.textContent = input.files[0]?.name || (input.dataset.old?'Текущий файл':'Выберите файл');
   label.parentElement.classList.toggle('filled',!!input.files[0]);
 });
+let extraSerial = 0;
+function addExtra(key) {
+  const ref = 'extra' + extraSerial++;
+  $(key+'Extras').insertAdjacentHTML('beforeend', `<div class="line extra" data-ref="${ref}">
+    ${docFields(ref,'Доп. документ')}
+    <button class="plain" type="button" onclick="this.closest('.extra').remove()">Убрать вложение</button>
+  </div>`);
+  $(ref+'Num').focus();
+}
+
 function addPerson(person={},docs=[]) {
   const i=serial++, key='p'+i;
+  const saved = docs.filter(d=>d.holder===person.id && d.kind==='Дополнительный документ');
   const find=kind=>docs.find(d=>d.holder===person.id && d.kind===kind);
   $('people').insertAdjacentHTML('beforeend',`<section class="card person" id="${key}" data-old="${person.id||''}">
     <div class="row"><h2>${icon('user')} ${i?'Член семьи':'Участник программы'}</h2>
@@ -136,7 +166,11 @@ function addPerson(person={},docs=[]) {
     <div class="twocol"><label>ФИО<input required maxlength="240" id="${key}Name" value="${esc(person.name)}"></label>
     <label>Дата рождения<input type="date" required id="${key}Birth" max="${state.today}" value="${esc(person.birth)}"></label></div>
     ${docFields(key+'id','Удостоверение',find('Удостоверение'))}
-    ${i?docFields(key+'fam','Документ члена семьи',find('Документ члена семьи')):''}</section>`);
+    ${i?docFields(key+'fam','Документ члена семьи',find('Документ члена семьи')):''}
+    ${saved.map(d=>`<p>Сохранён документ № ${esc(d.number)} · <a href="/file/${d.id}">${esc(d.filename)}</a></p>`).join('')}
+    <div id="${key}Extras"></div>
+    <button type="button" class="plain" onclick="addExtra('${key}')">${icon('plus')} Добавить документ этому человеку</button>
+  </section>`);
 }
 function edit(c=null) {
   const r=c?.revisions[0];
@@ -150,12 +184,12 @@ function edit(c=null) {
     <div class="card sticky">${r?`<div class="hint warm">Запрос № ${r.request.id} · ${esc(r.request.reason)}</div>`:''}
     <h2>${icon('calendar')} Сроки от прибытия</h2><div id="dates"></div><hr>
     <h3>Что приложить</h3><p>Общее свидетельство и удостоверение каждого человека. Для членов семьи добавьте подтверждающие документы.</p>
-    <p>Только учебные файлы · PDF, PNG, JPEG до 2 МБ каждый.</p>
+    <p>Чтобы дополнить комплект без замены, нажмите «Добавить документ этому человеку». Можно приложить несколько файлов.</p><p>Учебные PDF, PNG, JPEG от 1 байта до 2 МБ каждый.</p>
     <button class="wide">${r?'Отправить исправления':'Отправить заявление'}</button></div></form>`);
   if (r) r.people.forEach(p=>addPerson(p,r.docs)); else addPerson();
   $('arrival').onchange=async()=>{
     $('dates').innerHTML='';
-    $('dates').innerHTML=limits(await api('dates',{arrival:$('arrival').value}));
+    $('dates').innerHTML=limits(await api('dates',{arrival:$('arrival').value}),c);
   };
   $('arrival').onchange();
   $('form').onsubmit=async e=>{
@@ -166,6 +200,10 @@ function edit(c=null) {
       if(section.querySelector('input[type=radio]').checked) data.applicant=data.people.length;
       const p={id:Number(section.dataset.old),name:$(k+'Name').value,birth:$(k+'Birth').value,identity:await fileData(k+'id')};
       if(data.people.length) p.family=await fileData(k+'fam');
+      p.extras = [];
+      for (const row of section.querySelectorAll('.extra')) {
+        p.extras.push(await fileData(row.dataset.ref));
+      }
       data.people.push(p);
     }
     if(c) Object.assign(data,{id:c.id,version:c.version,reply:r.request.id});
@@ -176,6 +214,7 @@ async function fileData(key) {
   const input=$(key+'File'), file=input.files[0];
   const doc={number:$(key+'Num').value,id:Number(input.dataset.old)};
   if(file) {
+    if(file.size===0) throw Error('Пустой файл (0 байт). Выберите другой файл.');
     if(file.size>2097152) throw Error('Размер файла превышает 2 МБ');
     doc.filename=file.name;
     doc.data=await new Promise((resolve,reject)=>{
@@ -225,7 +264,7 @@ function detail(id) {
     `<div class="hint ${c.status===fix?'warm':''}">${esc(c.events.at(-1).details)}</div>`}
     ${decision(c)}<div class="card">${packageView(r)}
     ${c.revisions.slice(1).map(old=>`<details><summary>Предыдущая версия ${old.num}</summary>${packageView(old)}</details>`).join('')}</div></div>
-    <div><div class="card"><h2>${icon('calendar')} Сроки от прибытия</h2>${limits(r.dates,!!c.result)}</div>
+    <div><div class="card"><h2>${icon('calendar')} Сроки от прибытия</h2>${limits(r.dates,c)}</div>
     <div class="card"><h2>${icon('time')} История статусов</h2>${[...c.events].reverse().map(e=>`<div class="event">
     <b>${e.status}</b><p>${esc(e.details)}</p><small>${date(e.created)} · ${e.created.slice(11,16)} · Версия ${e.num}</small></div>`).join('')}</div></div></div>`);
 }

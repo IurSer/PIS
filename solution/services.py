@@ -46,7 +46,10 @@ class Service:
                           app, prev['num'] + 1 if prev else 1, form['arrival'], clean(form['address']), reply)
 
         def attach(doc, holder, kind, old_holder=None):
-            if doc.get('data'):
+            # Отсутствие поля data означает сохранение прежней копии.
+            # Явно переданные пустые данные означают ошибку замены.
+            if 'data' in doc:
+                require(isinstance(doc['data'], str) and doc['data'], 'Выбран пустой файл (0 байт)')
                 filename, content = decode_file(doc)
             else:
                 require(prev and doc.get('id'), 'Добавьте файл документа')
@@ -64,6 +67,19 @@ class Service:
             attach(person['identity'], holder, 'Удостоверение', person.get('id'))
             if index:
                 attach(person['family'], holder, 'Документ члена семьи', person.get('id'))
+            # У нового снимка собственные записи документов. Старый снимок неизменен.
+            if prev and person.get('id'):
+                require(self.one('SELECT id FROM person WHERE id=? AND rev=?', person['id'], prev['id']),
+                        'Человек не относится к предыдущей версии')
+                self.db.execute('''INSERT INTO document(rev, holder, kind, number, filename, content)
+                                   SELECT ?, ?, kind, number, filename, content FROM document
+                                   WHERE rev=? AND holder=? AND kind=?''',
+                                (rev, holder, prev['id'], person['id'], 'Дополнительный документ'))
+            extras = person.get('extras', [])
+            require(isinstance(extras, list), 'Проверьте список дополнительных документов')
+            for doc in extras:
+                require(isinstance(doc, dict) and 'data' in doc, 'Выберите дополнительный файл')
+                attach(doc, holder, 'Дополнительный документ')
         self.event(rev, REVIEW, f'Ответ на запрос № {reply}' if reply else 'Комплект принят')
 
     def event(self, rev, status, details):
@@ -125,6 +141,8 @@ class Service:
         case = self.case(app)
         case['events'] = self.rows('''SELECT e.*, r.num FROM event e JOIN revision r ON r.id=e.rev
                                       WHERE r.app=? ORDER BY e.id''', app)
+        # Факт подготовки фиксируем по первой принятой подаче, даже после исправлений.
+        case['submittedOn'] = case['events'][0]['created'][:10]
         case['status'] = case['events'][-1]['status']
         case['result'] = self.one('SELECT number,created FROM registration WHERE app=?', app)
         case['revisions'] = self.rows('SELECT * FROM revision WHERE app=? ORDER BY num DESC', app)

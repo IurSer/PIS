@@ -79,6 +79,62 @@ class TestService(unittest.TestCase):
             self.client.change('submit', dict(self.form, certificate={}))
         self.assertEqual(len(self.client.state()['cases']), 1)
 
+    def correction_form(self, case):
+        rev = case['revisions'][0]
+        person = dict(rev['people'][0])
+        person['identity'] = next(d for d in rev['docs'] if d['kind'] == 'Удостоверение')
+        return dict(self.form, id=1, version=case['version'], reply=rev['request']['id'],
+                    certificate=next(d for d in rev['docs'] if d['kind'] == 'Свидетельство'),
+                    people=[person])
+
+    def test_multiple_documents_survive_next_reply(self):
+        self.staff.change('correct', self.cmd)
+        reply = self.correction_form(self.client.detail(1))
+        reply['people'][0]['extras'] = [file('extra'), file('relation')]
+        self.client.change('reply', reply)
+        self.staff.change('correct', dict(self.cmd, version=2))
+        self.client.change('reply', self.correction_form(self.client.detail(1)))
+        current, previous, first = self.staff.detail(1)['revisions']
+        self.assertEqual(len(first['docs']), 2)
+        for rev in (current, previous):
+            self.assertCountEqual([doc['filename'] for doc in rev['docs']],
+                                  ['family.pdf', 'anna.pdf', 'extra.pdf', 'relation.pdf'])
+            for doc in rev['docs']:
+                if doc['kind'] != 'Свидетельство':
+                    self.assertEqual(doc['holder'], rev['people'][0]['id'])
+                self.assertEqual(self.staff.download(doc['id'])['content'],
+                                 (ROOT / 'samples' / doc['filename']).read_bytes())
+
+    def test_empty_replacement_rolls_back(self):
+        with self.db:
+            self.staff.change('correct', self.cmd)
+        reply = self.correction_form(self.client.detail(1))
+        reply['people'][0]['identity']['data'] = ''
+        with self.assertRaisesRegex(ValueError, '0 байт'), self.db:
+            self.client.change('reply', reply)
+        case = self.client.detail(1)
+        self.assertEqual(len(case['revisions']), 1)
+        self.assertEqual(case['status'], 'Требуются исправления')
+
+    def test_empty_supplement(self):
+        with self.db:
+            self.staff.change('correct', self.cmd)
+        reply = self.correction_form(self.client.detail(1))
+        reply['people'][0]['extras'] = [dict(file('extra'), data='')]
+        with self.assertRaisesRegex(ValueError, '0 байт'), self.db:
+            self.client.change('reply', reply)
+        self.assertEqual(len(self.client.detail(1)['revisions']), 1)
+
+    def test_first_submission_date_is_stable(self):
+        self.db.execute("UPDATE event SET created='2026-01-06 09:00:00'")
+        self.staff.change('correct', self.cmd)
+        self.client.change('reply', self.correction_form(self.client.detail(1)))
+        self.staff.change('invite', dict(self.cmd, version=2))
+        case = self.client.detail(1)
+        self.assertEqual(case['submittedOn'], '2026-01-06')
+        self.assertEqual(case['status'], 'Ожидает явки')
+        self.assertLessEqual(case['submittedOn'], case['revisions'][0]['dates'][0])
+
     def test_workdays(self):
         self.assertEqual(deadlines('2025-11-07'), ['2025-11-14', '2025-11-21'])
 
