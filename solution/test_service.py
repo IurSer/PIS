@@ -24,7 +24,7 @@ class TestService(unittest.TestCase):
         self.db.execute('INSERT INTO account VALUES (?,1)', (OFFICER,))
         self.client = self.login('79000000008')
         self.staff = self.login(OFFICER)
-        self.form = dict(address='Тюмень', arrival='2026-01-05', certificate=file('family'),
+        self.form = dict(address='Тюмень', arrival='2026-01-05', preparedOn='2026-01-06', certificate=file('family'),
                          applicant=0, people=[dict(name='Анна', birth='1991-04-04', identity=file('anna'))])
         self.client.change('submit', self.form)
         self.cmd = dict(id=1, version=0, note='Кабинет 8', present=True, matches=True)
@@ -134,6 +134,29 @@ class TestService(unittest.TestCase):
         self.assertEqual(case['submittedOn'], '2026-01-06')
         self.assertEqual(case['status'], 'Ожидает явки')
         self.assertLessEqual(case['submittedOn'], case['revisions'][0]['dates'][0])
+
+    def test_ready_before_late_submission(self):
+        self.db.execute("UPDATE event SET created='2026-01-15 09:00:00'")
+        self.staff.change('correct', self.cmd)
+        form = self.correction_form(self.client.detail(1))
+        with self.assertRaises(ValueError), self.db:
+            self.client.change('reply', dict(form, preparedOn='2026-01-07'))
+
+    def test_separate_dates(self):
+        self.db.execute("UPDATE event SET created='2026-01-15 09:00:00'")
+        self.staff.change('correct', self.cmd)
+        self.client.change('reply', self.correction_form(self.client.detail(1)))
+        case = self.client.detail(1)
+        for rev in case['revisions']:
+            self.assertEqual(rev['preparedOn'], '2026-01-06')
+            self.assertLess(rev['preparedOn'], rev['dates'][0])
+            self.assertGreater(case['submittedOn'], rev['dates'][0])
+
+    def test_invalid_preparation_dates(self):
+        from domain import validate
+        for day in [None, '', '2026-01-04', '2999-01-01', '2026-02-31']:
+            with self.assertRaises(ValueError):
+                validate(dict(self.form, preparedOn=day))
 
     def test_workdays(self):
         self.assertEqual(deadlines('2025-11-07'), ['2025-11-14', '2025-11-21'])

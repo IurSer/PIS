@@ -27,6 +27,8 @@ def connect():
 def init():
     with closing(connect()) as db, db:
         db.executescript((ROOT / 'schema.sql').read_text(encoding='utf-8'))
+        if 'preparedOn' not in {row['name'] for row in db.execute('PRAGMA table_info(revision)')}:
+            db.execute('ALTER TABLE revision ADD COLUMN preparedOn TEXT')
         db.execute('INSERT OR IGNORE INTO account VALUES (?,1)', (OFFICER,))
 
 

@@ -37,13 +37,15 @@ class Service:
         return token
 
     def revision(self, app, form, prev=None):
+        if prev and prev['preparedOn']:
+            require(form.get('preparedOn') == prev['preparedOn'], 'Дата готовности исходного комплекта уже зафиксирована')
         people = validate(form)
         reply = None
         if prev:
             reply = self.one('SELECT id FROM correction WHERE rev=?', prev['id'])['id']
             require(form['reply'] == reply)
-        rev = self.insert('INSERT INTO revision(app,num,arrival,address,reply) VALUES (?,?,?,?,?)',
-                          app, prev['num'] + 1 if prev else 1, form['arrival'], clean(form['address']), reply)
+        rev = self.insert('INSERT INTO revision(app,num,arrival,preparedOn,address,reply) VALUES (?,?,?,?,?,?)',
+                          app, prev['num'] + 1 if prev else 1, form['arrival'], form['preparedOn'], clean(form['address']), reply)
 
         def attach(doc, holder, kind, old_holder=None):
             # Отсутствие поля data означает сохранение прежней копии.
@@ -141,7 +143,7 @@ class Service:
         case = self.case(app)
         case['events'] = self.rows('''SELECT e.*, r.num FROM event e JOIN revision r ON r.id=e.rev
                                       WHERE r.app=? ORDER BY e.id''', app)
-        # Факт подготовки фиксируем по первой принятой подаче, даже после исправлений.
+        # Момент подачи хранится отдельно от даты готовности документов.
         case['submittedOn'] = case['events'][0]['created'][:10]
         case['status'] = case['events'][-1]['status']
         case['result'] = self.one('SELECT number,created FROM registration WHERE app=?', app)

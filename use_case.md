@@ -39,10 +39,10 @@ O --> Review
 O --> Invite
 O --> Check
 O --> Issue
-Submit ..> : include Validate
-Fix ..> : include Validate
-Ask ..> : extend Review
-Ask ..> : extend Check
+Submit ..> Validate : include
+Fix ..> Validate : include
+Ask ..> Review : extend
+Ask ..> Check : extend
 O --> Ask
 ```
 

@@ -40,6 +40,10 @@ def deadlines(arrival):
 
 def validate(form):
     deadlines(form['arrival'])
+    ready = form.get('preparedOn')
+    require(isinstance(ready, str) and len(ready) == 10, 'Укажите дату готовности комплекта')
+    require(date.fromisoformat(form['arrival']) <= date.fromisoformat(ready) <= date.fromisoformat(now()[:10]),
+            'Дата готовности должна быть между датой прибытия и сегодняшним днём включительно')
     clean(form['address'])
     people = form['people']
     require(isinstance(people, list) and len(people) > 0, 'Укажите участника')
