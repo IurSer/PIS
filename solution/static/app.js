@@ -84,8 +84,8 @@ async function load(id) {
 }
 function dashboard(archive=false) {
   const staff = state.user.officer;
-  const list = state.cases.filter(c => (c.status===done)===archive);
-  const completed = state.cases.filter(c=>c.status===done).length;
+  const list = archive ? state.archive : state.cases;
+  const completed = state.archive.length;
   const steps = [
     ['file','Сбор документов','Подготовьте комплект за 5 рабочих дней с прибытия.'],
     ['pin','Личный приём','Явитесь в УВМ МВД с оригиналами в течение 10 рабочих дней с прибытия.'],
@@ -98,14 +98,14 @@ function dashboard(archive=false) {
     `<button onclick="edit()">${icon('plus')} Подать заявление</button>`}${scene}</div>
     <div class="section-title"><h2>${staff?'Заявления':'Мои заявления'}</h2>
     <button class="plain push" onclick="load()">${icon('refresh')} Обновить</button></div>
-    <div class="tabs"><button class="${archive?'':'active'}" onclick="dashboard()">В работе <b>${state.cases.length-completed}</b></button>
+    <div class="tabs"><button class="${archive?'':'active'}" onclick="dashboard()">${staff?'Текущая очередь':'В работе'} <b>${state.cases.length}</b></button>
     <button class="${archive?'active':''}" onclick="dashboard(true)">Оказанные услуги <b>${completed}</b></button></div>
     ${list.map(c=>{
       const r=c.revisions[0];
       return `<div class="card record"><div class="row"><strong>№ ${c.id}　${esc(r.people.find(p=>p.applicant).name)}</strong>
       ${badge(c.status)}<button class="push" onclick="detail(${c.id})">${archive?'Получить результат':'Открыть'} ${icon('next')}</button></div>
       <div class="muted">Версия ${r.num}　·　Лиц в заявлении — ${r.people.length}　·　Прибытие ${date(r.arrival)}</div>
-      <div class="deadlines">${limits(r.dates,c)}</div><small class="muted">Учебный календарь · пн–пт без учёта праздников и переносов</small></div>`;
+      <div class="deadlines">${limits(r.dates,c)}</div><small class="muted">Календарь РФ · переносы учтены за 2025–2027 гг.</small></div>`;
     }).join('') || `<div class="card empty"><span class="tile">${icon('folder')}</span><div><b>${archive?'Завершённых заявлений пока нет':'Заявлений в работе пока нет'}</b>
       <div class="muted">${archive?'Здесь будут храниться результаты регистрации.':staff?'Новые заявления появятся здесь после отправки.':'После подачи здесь появится статус заявления.'}</div></div></div>`}
     ${staff?'':`<h2>Как получить услугу</h2><div class="steps">${steps.map(([k,a,b],i)=>`<div class="card"><span class="tile">${icon(k)}</span><small>0${i+1}</small><h3>${a}</h3>${b}</div>`).join('')}</div>`}`);
@@ -124,10 +124,13 @@ function limits(dates, application=null) {
     </div>`;
   }).join('');
 }
+let targets=[];
 function docFields(key,title,doc) {
+  const replace=targets.includes(doc?.id);
+  if(replace) title='Обязательная замена · '+title;
   return `<div class="twocol"><label>${title} · номер<input required id="${key}Num" maxlength="80" value="${esc(doc?.number)}"></label>
     <label>${doc?'Заменить файл':'Вложение'}<span class="upload">${icon('upload')}<span>${doc?esc(doc.filename):'Выберите файл'}</span>
-    <input type="file" id="${key}File" data-old="${doc?.id||''}" accept=".png,.jpg,.jpeg,.pdf" ${doc?'':'required'}></span></label></div>`;
+    <input type="file" id="${key}File" data-old="${doc?.id||''}" accept=".png,.jpg,.jpeg,.pdf" ${doc&&!replace?'':'required'}></span></label></div>`;
 }
 document.addEventListener('change', e => {
   const input = e.target;
@@ -167,13 +170,14 @@ function addPerson(person={},docs=[]) {
     <label>Дата рождения<input type="date" required id="${key}Birth" max="${state.today}" value="${esc(person.birth)}"></label></div>
     ${docFields(key+'id','Удостоверение',find('Удостоверение'))}
     ${i?docFields(key+'fam','Документ члена семьи',find('Документ члена семьи')):''}
-    ${saved.map(d=>`<p>Сохранён документ № ${esc(d.number)} · <a href="/file/${d.id}">${esc(d.filename)}</a></p>`).join('')}
+    ${saved.map(d=>targets.includes(d.id)?`<div class="extra" data-ref="saved${d.id}">${docFields('saved'+d.id,'Доп. документ',d)}</div>`:`<p>Сохранён документ № ${esc(d.number)} · <a href="/file/${d.id}">${esc(d.filename)}</a></p>`).join('')}
     <div id="${key}Extras"></div>
     <button type="button" class="plain" onclick="addExtra('${key}')">${icon('plus')} Добавить документ этому человеку</button>
   </section>`);
 }
 function edit(c=null) {
   const r=c?.revisions[0];
+  targets=r?.request?.targets||[];
   serial=0;
   show(`<button class="plain" onclick="load()">← В кабинет</button><h1>${c?'Исправление заявления № '+c.id:'Новое заявление'}</h1>
     <form id="form" class="grid"><div><section class="card"><h2>${icon('pin')} Прибытие и свидетельство</h2>
@@ -183,7 +187,7 @@ function edit(c=null) {
     ${docFields('cert','Свидетельство',r?.docs.find(d=>!d.holder))}</section>
     <div id="people"></div><button class="light" type="button" onclick="addPerson()">${icon('plus')} Добавить члена семьи</button></div>
     <div class="card sticky">${r?`<div class="hint warm">Запрос № ${r.request.id} · ${esc(r.request.reason)}</div>`:''}
-    <h2>${icon('calendar')} Сроки от прибытия</h2><p class="muted">Даты рассчитаны по учебному календарю. Считаем понедельник–пятницу со следующего дня после прибытия, без учёта праздников и переносов.</p><div id="dates"></div><hr>
+    <h2>${icon('calendar')} Сроки от прибытия</h2><p class="muted">Со следующего дня после прибытия по пятидневке РФ. Учтены праздники и переносы 2025–2027 годов. За пределами периода расчёт ориентировочный.</p><div id="dates"></div><hr>
     <h3>Что приложить</h3><p>Общее свидетельство и удостоверение каждого человека. Для членов семьи добавьте подтверждающие документы.</p>
     <p>Чтобы дополнить комплект без замены, нажмите «Добавить документ этому человеку». Можно приложить несколько файлов.</p><p>Учебные PDF, PNG, JPEG от 1 байта до 2 МБ каждый.</p>
     <button class="wide">${r?'Отправить исправления':'Отправить заявление'}</button></div></form>`);
@@ -238,7 +242,7 @@ async function fileData(key) {
 }
 function packageView(r) {
   function docs(id) {
-    return r.docs.filter(d=>d.holder===id).map(d=>`<div>${d.kind} № ${esc(d.number)} · <a href="/file/${d.id}">${esc(d.filename)} ↓</a></div>`).join('');
+    return r.docs.filter(d=>d.holder===id).map(d=>`<div>${r.request?.targets.includes(d.id)?'<b>К замене · </b>':''}${d.kind} № ${esc(d.number)} · <a href="/file/${d.id}">${esc(d.filename)} ↓</a></div>`).join('');
   }
   return `<h2>${icon('folder')} Комплект · версия ${r.num}</h2><p>${esc(r.address)} · прибытие ${date(r.arrival)} · комплект готов ${r.preparedOn?date(r.preparedOn):"—"}</p>
     ${docs(null)}${r.people.map(p=>`<div class="line"><b>${esc(p.name)}</b> · ${date(p.birth)}
@@ -253,18 +257,21 @@ function decision(c) {
     ${visit?`<label><input id="present" type="checkbox"> Личная явка подтверждена</label>
     <label><input id="matches" type="checkbox"> Оригиналы совпадают со сведениями</label>
     <button onclick="decide('register')">Поставить на учёт</button>`:
-    `<label>Подразделение и адрес приёма<input id="office" maxlength="240" placeholder="Укажите место явки"></label>
+    `<label><input type="checkbox" id="verified"> Состав семьи совпадает со свидетельством</label><label>Подразделение и адрес приёма<input id="office" maxlength="240" placeholder="Укажите место явки"></label>
     <button onclick="decide('invite')">Пригласить в УВМ МВД</button>`}
+    <hr><b>Какие файлы заменить?</b>
+    ${c.revisions[0].docs.map(d=>`<label><input type="checkbox" name="target" value="${d.id}"> ${esc(c.revisions[0].people.find(p=>p.id===d.holder)?.name||'Семья')} · ${esc(d.kind)} № ${esc(d.number)} · ${esc(d.filename)}</label>`).join('')}
     <label>Причина возврата<input id="note" maxlength="240" placeholder="Какой документ нужно исправить?"></label>
     <button class="light" onclick="decide('correct')">Вернуть на исправление</button></div>`;
 }
 function decide(action) {
   if(action==='correct' && $('matches')?.checked) return warn('Снимите отметку о совпадении оригиналов');
   run(action,{id:current.id,version:current.version,note:$(action==='invite'?'office':'note')?.value,
+    verified:$('verified')?.checked,targets:[...document.querySelectorAll('input[name=target]:checked')].map(e=>Number(e.value)),
     present:$('present')?.checked,matches:$('matches')?.checked});
 }
 function detail(id) {
-  const c=current=state.cases.find(x=>x.id===id), r=c.revisions[0];
+  const c=current=[...state.cases,...state.archive].find(x=>x.id===id), r=c.revisions[0];
   show(`<button class="plain" onclick="load()">← В кабинет</button>
     <div class="row"><h1>Заявление № ${id}</h1>${badge(c.status)}</div>
     <div class="grid"><div>
@@ -274,7 +281,7 @@ function detail(id) {
     `<div class="hint ${c.status===fix?'warm':''}">${esc(c.events.at(-1).details)}</div>`}
     ${decision(c)}<div class="card">${packageView(r)}
     ${c.revisions.slice(1).map(old=>`<details><summary>Предыдущая версия ${old.num}</summary>${packageView(old)}</details>`).join('')}</div></div>
-    <div><div class="card"><h2>${icon('calendar')} Сроки от прибытия</h2><p class="muted">Даты рассчитаны по учебному календарю. Считаем понедельник–пятницу со следующего дня после прибытия, без учёта праздников и переносов.</p>${limits(r.dates,c)}</div>
+    <div><div class="card"><h2>${icon('calendar')} Сроки от прибытия</h2><p class="muted">Со следующего дня после прибытия по пятидневке РФ. Учтены праздники и переносы 2025–2027 годов. За пределами периода расчёт ориентировочный.</p>${limits(r.dates,c)}</div>
     <div class="card"><h2>${icon('time')} История статусов</h2>${[...c.events].reverse().map(e=>`<div class="event">
     <b>${e.status}</b><p>${esc(e.details)}</p><small>${date(e.created)} · ${e.created.slice(11,16)} · Версия ${e.num}</small></div>`).join('')}</div></div></div>`);
 }

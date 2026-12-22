@@ -27,7 +27,7 @@ class TestService(unittest.TestCase):
         self.form = dict(address='Тюмень', arrival='2026-01-05', preparedOn='2026-01-06', certificate=file('family'),
                          applicant=0, people=[dict(name='Анна', birth='1991-04-04', identity=file('anna'))])
         self.client.change('submit', self.form)
-        self.cmd = dict(id=1, version=0, note='Кабинет 8', present=True, matches=True)
+        self.cmd = dict(id=1, version=0, note='Кабинет 8', targets=[2], verified=True, present=True, matches=True)
         self.db.commit()
 
     def login(self, phone):
@@ -66,7 +66,7 @@ class TestService(unittest.TestCase):
     def test_repeat_visit(self):
         self.staff.change('invite', self.cmd)
         self.staff.change('correct', dict(self.cmd, version=1, matches=False, note='Замените копию'))
-        self.client.change('reply', dict(self.form, id=1, version=2, reply=1))
+        self.client.change('reply', self.correction_form(self.client.detail(1)))
         self.staff.change('invite', dict(self.cmd, version=3))
         self.staff.change('register', dict(self.cmd, version=4))
         case = self.client.detail(1)
@@ -83,6 +83,7 @@ class TestService(unittest.TestCase):
         rev = case['revisions'][0]
         person = dict(rev['people'][0])
         person['identity'] = next(d for d in rev['docs'] if d['kind'] == 'Удостоверение')
+        person['identity'] = dict(file('updated' if rev['num']==1 else 'anna'), id=person['identity']['id'])
         return dict(self.form, id=1, version=case['version'], reply=rev['request']['id'],
                     certificate=next(d for d in rev['docs'] if d['kind'] == 'Свидетельство'),
                     people=[person])
@@ -92,13 +93,13 @@ class TestService(unittest.TestCase):
         reply = self.correction_form(self.client.detail(1))
         reply['people'][0]['extras'] = [file('extra'), file('relation')]
         self.client.change('reply', reply)
-        self.staff.change('correct', dict(self.cmd, version=2))
+        self.staff.change('correct', dict(self.cmd, version=2, targets=[4]))
         self.client.change('reply', self.correction_form(self.client.detail(1)))
         current, previous, first = self.staff.detail(1)['revisions']
         self.assertEqual(len(first['docs']), 2)
         for rev in (current, previous):
             self.assertCountEqual([doc['filename'] for doc in rev['docs']],
-                                  ['family.pdf', 'anna.pdf', 'extra.pdf', 'relation.pdf'])
+                                  ['family.pdf', 'updated.pdf' if rev['num']==2 else 'anna.pdf', 'extra.pdf', 'relation.pdf'])
             for doc in rev['docs']:
                 if doc['kind'] != 'Свидетельство':
                     self.assertEqual(doc['holder'], rev['people'][0]['id'])
@@ -136,14 +137,14 @@ class TestService(unittest.TestCase):
         self.assertLessEqual(case['submittedOn'], case['revisions'][0]['dates'][0])
 
     def test_ready_before_late_submission(self):
-        self.db.execute("UPDATE event SET created='2026-01-15 09:00:00'")
+        self.db.execute("UPDATE event SET created='2026-01-19 09:00:00'")
         self.staff.change('correct', self.cmd)
         form = self.correction_form(self.client.detail(1))
         with self.assertRaises(ValueError), self.db:
             self.client.change('reply', dict(form, preparedOn='2026-01-07'))
 
     def test_separate_dates(self):
-        self.db.execute("UPDATE event SET created='2026-01-15 09:00:00'")
+        self.db.execute("UPDATE event SET created='2026-01-19 09:00:00'")
         self.staff.change('correct', self.cmd)
         self.client.change('reply', self.correction_form(self.client.detail(1)))
         case = self.client.detail(1)
@@ -157,6 +158,73 @@ class TestService(unittest.TestCase):
         for day in [None, '', '2026-01-04', '2999-01-01', '2026-02-31']:
             with self.assertRaises(ValueError):
                 validate(dict(self.form, preparedOn=day))
+
+    def test_request_scope(self):
+        for ids in [[], [999], [2,2]]:
+            with self.assertRaises(ValueError), self.db:
+                self.staff.change('correct', dict(self.cmd, targets=ids))
+        with self.assertRaises(ValueError), self.db:
+            self.staff.change('invite', dict(self.cmd, verified=False))
+
+    def test_no_false_reply(self):
+        with self.db:
+            self.staff.change('correct', self.cmd)
+        for doc in [dict(id=2,number='08'),dict(file('anna'),id=2,filename='new.pdf'),
+                    dict(file('updated'),id=1),None]:
+            reply = self.correction_form(self.client.detail(1))
+            reply['people'][0].update(identity=doc, extras=[file('extra')])
+            with self.assertRaises(ValueError), self.db:
+                self.client.change('reply', reply)
+            self.assertEqual(len(self.client.detail(1)['revisions']),1)
+            self.assertEqual(self.client.detail(1)['status'],'Требуются исправления')
+
+    def test_multiple_targets(self):
+        with self.db:
+            self.staff.change('correct', dict(self.cmd,targets=[1,2]))
+        reply = self.correction_form(self.client.detail(1))
+        with self.assertRaises(ValueError), self.db:
+            self.client.change('reply', reply)
+        reply['certificate'] = dict(file('relation'),id=1)
+        self.client.change('reply',reply)
+        self.assertEqual(len(self.staff.detail(1)['revisions']),2)
+
+    def test_archive(self):
+        self.staff.change('invite',self.cmd)
+        self.staff.change('register',dict(self.cmd,version=1))
+        self.assertEqual(self.staff.state()['cases'],[])
+        self.assertEqual(self.staff.state()['archive'][0]['id'],1)
+
+    def test_removed_holder(self):
+        child = dict(name='Илья',birth='2016-05-10',identity=file('child'),family=file('relation'))
+        with self.db:
+            self.client.change('submit',dict(self.form,people=self.form['people']+[child]))
+            rev = self.client.detail(2)['revisions'][0]
+            target = next(d['id'] for d in rev['docs'] if d['filename']=='child.pdf')
+            self.staff.change('correct',dict(self.cmd,id=2,targets=[target]))
+        reply = self.correction_form(self.client.detail(2))
+        reply['id'] = 2
+        reply['people'][0]['identity'] = next(d for d in rev['docs'] if d['filename']=='anna.pdf')
+        with self.assertRaises(ValueError), self.db:
+            self.client.change('reply',reply)
+        self.assertEqual(len(self.client.detail(2)['revisions']),1)
+        reply['people'].append(dict(child,id=rev['people'][1]['id'],identity=dict(file('updated'),id=target)))
+        self.client.change('reply',reply)
+        self.assertEqual(len(self.client.detail(2)['revisions']),2)
+
+    def test_legacy_request(self):
+        with self.db:
+            self.staff.change('correct', self.cmd)
+            self.db.execute('DELETE FROM correction_target')
+        reply = self.correction_form(self.client.detail(1))
+        with self.assertRaises(ValueError), self.db:
+            self.client.change('reply',reply)
+        reply['certificate'] = dict(file('relation'),id=1)
+        self.client.change('reply',reply)
+
+    def test_calendar(self):
+        self.assertEqual(deadlines('2025-12-30'),['2026-01-16','2026-01-23'])
+        self.assertEqual(deadlines('2026-05-04')[0],'2026-05-12')
+        self.assertEqual(deadlines('2025-10-27')[0],'2025-11-01')
 
     def test_workdays(self):
         self.assertEqual(deadlines('2025-11-07'), ['2025-11-14', '2025-11-21'])

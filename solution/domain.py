@@ -27,13 +27,30 @@ def phone_number(value):
     return '7' + phone[1:]
 
 
+# Пятидневная неделя РФ. Постановления Правительства № 1335, 1466, 1187.
+DAYS_OFF = {
+    2025: {502, 508, 613, 1103, 1231},
+    2026: {109, 309, 511, 1231},
+    2027: {222, 503, 510, 614, 1105, 1231},
+}
+WORK_SAT = {(2025, 1101), (2027, 220)}
+
+
+def working(day):
+    code = day.month * 100 + day.day
+    if (day.year, code) in WORK_SAT:
+        return True
+    holiday = code <= 108 or code in {223, 308, 501, 509, 612, 1104}
+    return day.weekday() < 5 and not holiday and code not in DAYS_OFF.get(day.year, set())
+
+
 def deadlines(arrival):
     day = date.fromisoformat(arrival)
     require(date(1900, 1, 1) <= day <= date.fromisoformat(now()[:10]), 'Проверьте дату прибытия')
     days = []
     while len(days) < 10:
         day += timedelta(days=1)
-        if day.weekday() < 5:
+        if working(day):
             days.append(day.isoformat())
     return [days[4], days[9]]
 
