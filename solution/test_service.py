@@ -136,12 +136,97 @@ class TestService(unittest.TestCase):
         self.assertEqual(case['status'], 'Ожидает явки')
         self.assertLessEqual(case['submittedOn'], case['revisions'][0]['dates'][0])
 
-    def test_ready_before_late_submission(self):
-        self.db.execute("UPDATE event SET created='2026-01-19 09:00:00'")
-        self.staff.change('correct', self.cmd)
-        form = self.correction_form(self.client.detail(1))
+    def open_request(self, *codes, targets=None):
+        with self.db:
+            self.staff.change('correct', dict(self.cmd, targets=targets or [],
+                                              requirements=list(codes), note='Уточните данные'))
+        case = self.client.detail(1)
+        rev = case['revisions'][0]
+        form = self.correction_form(case)
+        form['people'][0]['identity'] = next(d for d in rev['docs'] if d['kind'] == 'Удостоверение')
+        return form
+
+    def reject_reply(self, form):
         with self.assertRaises(ValueError), self.db:
-            self.client.change('reply', dict(form, preparedOn='2026-01-07'))
+            self.client.change('reply', form)
+        case = self.client.detail(1)
+        self.assertEqual(len(case['revisions']), 1)
+        self.assertEqual(case['status'], 'Требуются исправления')
+        self.assertEqual(case['version'], 1)
+
+    def test_date_only_preserves_history_and_files(self):
+        form = self.open_request('preparedOn')
+        self.reject_reply(form)
+        self.reject_reply(dict(form, preparedOn='2025-12-01'))
+        self.client.change('reply', dict(form, preparedOn='2026-01-07'))
+        case = self.client.detail(1)
+        new, old = case['revisions']
+        self.assertEqual(old['request']['targets'], [])
+        self.assertEqual((old['preparedOn'], new['preparedOn']), ('2026-01-06', '2026-01-07'))
+        self.assertIn('2026-01-06 → 2026-01-07', case['events'][-1]['details'])
+        for previous, current in zip(old['docs'], new['docs']):
+            self.assertEqual(self.client.download(previous['id']), self.client.download(current['id']))
+
+    def test_date_can_change_during_replacement(self):
+        self.staff.change('correct', self.cmd)
+        reply = self.correction_form(self.client.detail(1))
+        self.client.change('reply', dict(reply, preparedOn='2026-01-09'))
+        self.assertEqual(self.staff.detail(1)['revisions'][0]['preparedOn'], '2026-01-09')
+
+    def test_only_requested_fields_count(self):
+        form = self.open_request('address', 'name:1')
+        self.reject_reply(dict(form, address='Новый адрес'))
+        form['people'][0]['name'] = 'Анна Миронова'
+        self.reject_reply(dict(form, address=' Тюмень '))
+        self.client.change('reply', dict(form, address='Тюмень, ул. Учебная, 8'))
+        latest = self.client.detail(1)['revisions'][0]
+        self.assertEqual(latest['people'][0]['name'], 'Анна Миронова')
+        self.assertEqual(len(latest['docs']), 2)
+
+    def test_only_extra_document(self):
+        form = self.open_request('extra:1')
+        self.reject_reply(form)
+        person = form['people'][0]
+        person['extras'] = [dict(file('anna'), filename='renamed.pdf')]
+        self.reject_reply(form)
+        person['extras'] = [file('extra')]
+        self.client.change('reply', form)
+        new, old = self.staff.detail(1)['revisions']
+        self.assertEqual(len(old['docs']), 2)
+        self.assertCountEqual([doc['filename'] for doc in new['docs']],
+                              ['anna.pdf', 'family.pdf', 'extra.pdf'])
+
+    def test_combined_request_needs_every_item(self):
+        form = self.open_request('extra:1', 'preparedOn', targets=[2])
+        form['preparedOn'] = '2026-01-07'
+        person = form['people'][0]
+        person['extras'] = [file('extra')]
+        self.reject_reply(form)
+        person['identity'] = dict(file('updated'), id=2)
+        person['extras'] = []
+        self.reject_reply(form)
+        person['extras'] = [file('extra')]
+        self.client.change('reply', form)
+        self.assertEqual(self.client.detail(1)['status'], 'На проверке')
+
+    def test_unknown_or_malformed_requirements(self):
+        for codes in [['extra:999'], ['phone'], ['address', 'address'], 'preparedOn', [None]]:
+            with self.assertRaises(ValueError), self.db:
+                self.staff.change('correct', dict(self.cmd, targets=[], requirements=codes))
+        self.assertFalse(self.client.detail(1)['revisions'][0]['request'])
+
+    def test_correction_after_visit_without_replacement(self):
+        self.staff.change('invite', self.cmd)
+        self.staff.change('correct', dict(self.cmd, version=1, targets=[], requirements=['number:1'],
+                                          matches=False))
+        case = self.client.detail(1)
+        form = self.correction_form(case)
+        form['people'][0]['identity'] = case['revisions'][0]['docs'][1]
+        form['certificate']['number'] = 'С-009'
+        self.client.change('reply', form)
+        self.staff.change('invite', dict(self.cmd, version=3))
+        self.staff.change('register', dict(self.cmd, version=4))
+        self.assertEqual(self.staff.detail(1)['status'], 'Поставлены на учёт')
 
     def test_separate_dates(self):
         self.db.execute("UPDATE event SET created='2026-01-19 09:00:00'")
@@ -215,11 +300,46 @@ class TestService(unittest.TestCase):
         with self.db:
             self.staff.change('correct', self.cmd)
             self.db.execute('DELETE FROM correction_target')
+            self.db.executescript((ROOT / 'schema.sql').read_text(encoding='utf-8'))
         reply = self.correction_form(self.client.detail(1))
         with self.assertRaises(ValueError), self.db:
             self.client.change('reply',reply)
         reply['certificate'] = dict(file('relation'),id=1)
         self.client.change('reply',reply)
+
+    def test_restart_keeps_field_request_without_targets(self):
+        reply = self.open_request('address')
+        self.db.executescript((ROOT / 'schema.sql').read_text(encoding='utf-8'))
+        request = self.client.detail(1)['revisions'][0]['request']
+        self.assertEqual(request['targets'], [])
+        self.client.change('reply', dict(reply, address='Другой адрес'))
+
+    def test_supplement_cannot_double_as_replacement(self):
+        form = self.open_request('extra:1', targets=[2])
+        form['people'][0]['identity'] = dict(file('updated'), id=2)
+        form['people'][0]['extras'] = [file('updated')]
+        self.reject_reply(form)
+
+    def test_extra_for_wrong_person(self):
+        child = dict(name='Илья', birth='2016-05-10', identity=file('child'), family=file('relation'))
+        with self.db:
+            self.client.change('submit', dict(self.form, people=self.form['people'] + [child]))
+            rev = self.client.detail(2)['revisions'][0]
+            parent, son = rev['people']
+            code = f"extra:{son['id']}"
+            self.staff.change('correct', dict(self.cmd, id=2, targets=[], requirements=[code]))
+        case = self.client.detail(2)
+        reply = self.correction_form(case)
+        reply['id'] = 2
+        reply['people'][0].update(identity=rev['docs'][1], extras=[file('extra')])
+        reply['people'].append(dict(son, identity=rev['docs'][2], family=rev['docs'][3]))
+        with self.assertRaises(ValueError), self.db:
+            self.client.change('reply', reply)
+        reply['people'][1]['extras'] = reply['people'][0].pop('extras')
+        self.client.change('reply', reply)
+        latest = self.client.detail(2)['revisions'][0]
+        extra = next(d for d in latest['docs'] if d['filename'] == 'extra.pdf')
+        self.assertEqual(extra['holder'], latest['people'][1]['id'])
 
     def test_calendar(self):
         self.assertEqual(deadlines('2025-12-30'),['2026-01-16','2026-01-23'])

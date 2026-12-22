@@ -124,7 +124,7 @@ function limits(dates, application=null) {
     </div>`;
   }).join('');
 }
-let targets=[];
+let targets=[], requirements=[];
 function docFields(key,title,doc) {
   const replace=targets.includes(doc?.id);
   if(replace) title='Обязательная замена · '+title;
@@ -170,7 +170,8 @@ function addPerson(person={},docs=[]) {
     <label>Дата рождения<input type="date" required id="${key}Birth" max="${state.today}" value="${esc(person.birth)}"></label></div>
     ${docFields(key+'id','Удостоверение',find('Удостоверение'))}
     ${i?docFields(key+'fam','Документ члена семьи',find('Документ члена семьи')):''}
-    ${saved.map(d=>targets.includes(d.id)?`<div class="extra" data-ref="saved${d.id}">${docFields('saved'+d.id,'Доп. документ',d)}</div>`:`<p>Сохранён документ № ${esc(d.number)} · <a href="/file/${d.id}">${esc(d.filename)}</a></p>`).join('')}
+    ${saved.map(d=>targets.includes(d.id)||requirements.includes('number:'+d.id)?`<div class="extra" data-ref="saved${d.id}">${docFields('saved'+d.id,'Доп. документ',d)}</div>`:`<p>Сохранён документ № ${esc(d.number)} · <a href="/file/${d.id}">${esc(d.filename)}</a></p>`).join('')}
+    ${requirements.includes('extra:'+person.id)?'<p class="hint warm">Добавьте новый документ для этого человека.</p>':''}
     <div id="${key}Extras"></div>
     <button type="button" class="plain" onclick="addExtra('${key}')">${icon('plus')} Добавить документ этому человеку</button>
   </section>`);
@@ -178,15 +179,17 @@ function addPerson(person={},docs=[]) {
 function edit(c=null) {
   const r=c?.revisions[0];
   targets=r?.request?.targets||[];
+  requirements=r?.request?.requirements||[];
   serial=0;
   show(`<button class="plain" onclick="load()">← В кабинет</button><h1>${c?'Исправление заявления № '+c.id:'Новое заявление'}</h1>
     <form id="form" class="grid"><div><section class="card"><h2>${icon('pin')} Прибытие и свидетельство</h2>
     <div class="twocol"><label>Дата прибытия<input required type="date" id="arrival" max="${state.today}" value="${r?.arrival||state.today}"></label>
-    <label>Дата готовности комплекта<input required id="preparedOn" type="date" max="${state.today}" value="${r?.preparedOn||''}" ${r?.preparedOn?'readonly':''}></label></div>
+    <label>Дата готовности комплекта<input required id="preparedOn" type="date" max="${state.today}" value="${r?.preparedOn||''}"></label></div>
+    ${r ? `<p class="muted">Готовность в версии ${r.num} · ${r.preparedOn ? date(r.preparedOn) : 'не указана'}. При исправлении прежняя дата останется в истории.</p>` : ''}
     <div><label>Адрес проживания<input required id="address" maxlength="240" value="${esc(r?.address)}"></label></div>
     ${docFields('cert','Свидетельство',r?.docs.find(d=>!d.holder))}</section>
     <div id="people"></div><button class="light" type="button" onclick="addPerson()">${icon('plus')} Добавить члена семьи</button></div>
-    <div class="card sticky">${r?`<div class="hint warm">Запрос № ${r.request.id} · ${esc(r.request.reason)}</div>`:''}
+    <div class="card sticky">${r?`<div class="hint warm">Запрос № ${r.request.id} · ${esc(r.request.reason)}${requestList(r)}</div>`:''}
     <h2>${icon('calendar')} Сроки от прибытия</h2><p class="muted">Со следующего дня после прибытия по пятидневке РФ. Учтены праздники и переносы 2025–2027 годов. За пределами периода расчёт ориентировочный.</p><div id="dates"></div><hr>
     <h3>Что приложить</h3><p>Общее свидетельство и удостоверение каждого человека. Для членов семьи добавьте подтверждающие документы.</p>
     <p>Чтобы дополнить комплект без замены, нажмите «Добавить документ этому человеку». Можно приложить несколько файлов.</p><p>Учебные PDF, PNG, JPEG от 1 байта до 2 МБ каждый.</p>
@@ -240,12 +243,28 @@ async function fileData(key) {
   }
   return doc;
 }
+function requestList(revision) {
+  const request = revision.request;
+  if (!request) return '';
+  const items = [...request.labels];
+  for (const doc of revision.docs) {
+    if (request.targets.includes(doc.id)) items.push('Заменить · ' + doc.filename);
+  }
+  return `<ul>${items.map(item=>`<li>${esc(item)}</li>`).join('')}</ul>`;
+}
+
+function requirementGroup(title, options) {
+  const rows = Object.entries(options).map(([code, label]) =>
+    `<label><input type="checkbox" name="requirement" value="${esc(code)}"> ${esc(label)}</label>`);
+  return `<details class="line"><summary>${title}</summary>${rows.join('')}</details>`;
+}
+
 function packageView(r) {
   function docs(id) {
     return r.docs.filter(d=>d.holder===id).map(d=>`<div>${r.request?.targets.includes(d.id)?'<b>К замене · </b>':''}${d.kind} № ${esc(d.number)} · <a href="/file/${d.id}">${esc(d.filename)} ↓</a></div>`).join('');
   }
   return `<h2>${icon('folder')} Комплект · версия ${r.num}</h2><p>${esc(r.address)} · прибытие ${date(r.arrival)} · комплект готов ${r.preparedOn?date(r.preparedOn):"—"}</p>
-    ${docs(null)}${r.people.map(p=>`<div class="line"><b>${esc(p.name)}</b> · ${date(p.birth)}
+    ${requestList(r)}${docs(null)}${r.people.map(p=>`<div class="line"><b>${esc(p.name)}</b> · ${date(p.birth)}
     <p>${p.participant?'Участник программы':'Член семьи'}${p.applicant?' · Заявитель':''}</p>${docs(p.id)}</div>`).join('')}
     ${r.reply?'Ответ на запрос № '+r.reply:''}`;
 }
@@ -259,14 +278,19 @@ function decision(c) {
     <button onclick="decide('register')">Поставить на учёт</button>`:
     `<label><input type="checkbox" id="verified"> Состав семьи совпадает со свидетельством</label><label>Подразделение и адрес приёма<input id="office" maxlength="240" placeholder="Укажите место явки"></label>
     <button onclick="decide('invite')">Пригласить в УВМ МВД</button>`}
-    <hr><b>Какие файлы заменить?</b>
+    <hr><h3>Что нужно исправить?</h3>
+    <p class="muted">Выберите один или несколько пунктов. Для правки анкеты и добавления справки замена копий не нужна.</p>
+    ${requirementGroup('Исправить данные анкеты', c.options.fields)}
+    ${requirementGroup('Добавить документ', c.options.extras)}
+    <details class="line"><summary>Заменить существующие файлы</summary>
     ${c.revisions[0].docs.map(d=>`<label><input type="checkbox" name="target" value="${d.id}"> ${esc(c.revisions[0].people.find(p=>p.id===d.holder)?.name||'Семья')} · ${esc(d.kind)} № ${esc(d.number)} · ${esc(d.filename)}</label>`).join('')}
-    <label>Причина возврата<input id="note" maxlength="240" placeholder="Какой документ нужно исправить?"></label>
+    </details><label>Причина возврата<input id="note" maxlength="240" placeholder="Опишите ошибку или назовите нужную справку"></label>
     <button class="light" onclick="decide('correct')">Вернуть на исправление</button></div>`;
 }
 function decide(action) {
   if(action==='correct' && $('matches')?.checked) return warn('Снимите отметку о совпадении оригиналов');
   run(action,{id:current.id,version:current.version,note:$(action==='invite'?'office':'note')?.value,
+    requirements:[...document.querySelectorAll('input[name=requirement]:checked')].map(e=>e.value),
     verified:$('verified')?.checked,targets:[...document.querySelectorAll('input[name=target]:checked')].map(e=>Number(e.value)),
     present:$('present')?.checked,matches:$('matches')?.checked});
 }

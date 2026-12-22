@@ -36,17 +36,59 @@ class Service:
         self.insert('INSERT INTO session VALUES (?,?,?)', token, phone, int(time.time()) + 28800)
         return token
 
+    def options(self, rid):
+        """Сервер формирует допустимые требования по конкретной версии."""
+        fields = {
+            'address': 'Адрес проживания',
+            'arrival': 'Дата прибытия',
+            'preparedOn': 'Дата готовности комплекта',
+            'members': 'Состав семьи',
+            'applicant': 'Кто подаёт заявление',
+        }
+        extras = {}
+        for person in self.rows('SELECT id, name FROM person WHERE rev=? ORDER BY id', rid):
+            key, name = person['id'], person['name']
+            fields[f'name:{key}'] = f'ФИО · {name}'
+            fields[f'birth:{key}'] = f'Дата рождения · {name}'
+            extras[f'extra:{key}'] = f'Дополнительный документ · {name}'
+        for doc in self.rows('SELECT id, kind, number FROM document WHERE rev=? ORDER BY id', rid):
+            fields[f"number:{doc['id']}"] = f"Номер · {doc['kind']} № {doc['number']}"
+        return dict(fields=fields, extras=extras)
+
+    def requirements(self, request):
+        rows = self.rows('SELECT code FROM correction_requirement WHERE request=? ORDER BY code', request)
+        return [row['code'] for row in rows]
+
     def targets(self, request):
         rows = self.rows('SELECT doc FROM correction_target WHERE request=?', request)
-        if not rows:
-            # Старые запросы без списка: безопасно требуем обновить обязательный комплект.
-            rows = self.rows("""SELECT d.id AS doc FROM document d JOIN correction c ON c.rev=d.rev
-                                WHERE c.id=? AND d.kind!='Дополнительный документ'""", request)
         return [r['doc'] for r in rows]
 
+    def check_reply(self, prev, form, reply, changed):
+        """Каждый запрошенный пункт должен быть выполнен независимо от остальных."""
+        people = form['people']
+        before = self.rows('SELECT * FROM person WHERE rev=?', prev['id'])
+        current = {p['id']: p for p in people if p.get('id')}
+        for field in ('arrival', 'preparedOn', 'address'):
+            if clean(form[field]) != prev[field]:
+                changed.add(field)
+        if set(current) != {p['id'] for p in before} or len(people) != len(before):
+            changed.add('members')
+        applicant = next(p['id'] for p in before if p['applicant'])
+        if people[form['applicant']].get('id') != applicant:
+            changed.add('applicant')
+        for person in before:
+            key = person['id']
+            if key in current:
+                for field in ('name', 'birth'):
+                    if clean(current[key][field]) != person[field]:
+                        changed.add(f'{field}:{key}')
+
+        options = self.options(prev['id'])
+        labels = {**options['fields'], **options['extras']}
+        for code in self.requirements(reply):
+            require(code in changed, 'Не выполнено требование: ' + labels[code])
+
     def revision(self, app, form, prev=None):
-        if prev and prev['preparedOn']:
-            require(form.get('preparedOn') == prev['preparedOn'], 'Дата готовности исходного комплекта уже зафиксирована')
         people = validate(form)
         reply = None
         if prev:
@@ -55,6 +97,8 @@ class Service:
         # Сначала собираем весь комплект. До конца проверки нет записей новой версии.
         old_docs = {d['id']: d for d in self.rows('SELECT * FROM document WHERE rev=?', prev['id'])} if prev else {}
         targets = set(self.targets(reply)) if prev else set()
+        changed = set()
+        additions = []
         pending = []
         seen = set()
 
@@ -66,9 +110,17 @@ class Service:
             if doc.get('id'):
                 require(doc['id'] == old_id, 'Документ другого человека или версии')
             number = clean(doc.get('number'), 80)
+            if prior and number != prior['number']:
+                changed.add(f'number:{old_id}')
             if 'data' in doc:
                 require(isinstance(doc['data'], str) and doc['data'], 'Выбран пустой файл (0 байт)')
                 filename, content = decode_file(doc)
+                is_extra = kind == 'Дополнительный документ' and prior is None
+                if is_extra and prev:
+                    require(all(content != d['content'] for d in old_docs.values()),
+                            'Для дополнения нужен новый файл, а не прежняя копия')
+                    additions.append(content)
+                    changed.add(f'extra:{owner}')
                 if old_id in targets:
                     require(doc.get('id') == old_id, 'Укажите заменяемый документ')
                     require(all(content != d['content'] for d in old_docs.values()),
@@ -106,6 +158,11 @@ class Service:
                 else:
                     collect(doc, index, 'Дополнительный документ', owner)
         require(not targets, 'Нужны замены всех отмеченных документов исходных владельцев')
+        for content in additions:
+            require(sum(item[-1] == content for item in pending) == 1,
+                    'Новый документ не должен повторять другую копию')
+        if prev:
+            self.check_reply(prev, form, reply, changed)
         rev = self.insert('INSERT INTO revision(app,num,arrival,preparedOn,address,reply) VALUES (?,?,?,?,?,?)',
                           app, prev['num'] + 1 if prev else 1, form['arrival'], form['preparedOn'], clean(form['address']), reply)
         holders = {None: None}
@@ -115,7 +172,11 @@ class Service:
         for index, kind, number, filename, content in pending:
             self.insert('INSERT INTO document(rev,holder,kind,number,filename,content) VALUES (?,?,?,?,?,?)',
                         rev, holders[index], kind, number, filename, content)
-        self.event(rev, REVIEW, f'Ответ на запрос № {reply}' if reply else 'Комплект принят')
+        details = f'Ответ на запрос № {reply}' if reply else 'Комплект принят'
+        if prev and 'preparedOn' in changed:
+            old_date = prev['preparedOn'] or 'не указана'
+            details += f" · Дата готовности: {old_date} → {form['preparedOn']}"
+        self.event(rev, REVIEW, details)
 
     def event(self, rev, status, details):
         self.insert('INSERT INTO event(rev,actor,status,details,created) VALUES (?,?,?,?,?)',
@@ -125,6 +186,32 @@ class Service:
         case = self.one('SELECT * FROM application WHERE id=?', app)
         require(case and (self.user['officer'] or case['owner'] == self.user['phone']))
         return case
+
+    def _request_correction(self, rid, status, data):
+        """Для правки анкеты или дополнения список замен может быть пустым."""
+        actor = self.user['phone']
+        reason = clean(data['note'])
+        selected = data.get('targets', [])
+        codes = data.get('requirements', [])
+        require(isinstance(selected, list) and all(type(i) is int for i in selected),
+                'Проверьте документы для замены')
+        options = self.options(rid)
+        allowed = set(options['fields']) | set(options['extras'])
+        require(isinstance(codes, list) and all(isinstance(c, str) and c in allowed for c in codes)
+                and len(codes) == len(set(codes)), 'Проверьте пункты запроса')
+        require(selected or codes, 'Выберите поле анкеты, дополнительный документ или замену копии')
+        available = {d['id'] for d in self.rows('SELECT id FROM document WHERE rev=?', rid)}
+        require(set(selected) <= available and len(set(selected)) == len(selected), 'Проверьте список документов')
+        if status == WAIT:
+            require(data.get('present') is True, 'Подтвердите явку')
+            self.insert('INSERT INTO visit(rev,officer,matches,note,created) VALUES (?,?,0,?,?)',
+                        rid, actor, reason, now())
+        request = self.insert('INSERT INTO correction(rev,reason,officer) VALUES (?,?,?)', rid, reason, actor)
+        self.db.executemany('INSERT INTO correction_target(request,doc) VALUES (?,?)',
+                            [(request, doc) for doc in selected])
+        self.db.executemany('INSERT INTO correction_requirement(request,code) VALUES (?,?)',
+                            [(request, code) for code in codes])
+        self.event(rid, FIX, f'Запрос № {request} · {reason}')
 
     def change(self, action, data):
         require(self.user)
@@ -150,20 +237,7 @@ class Service:
             self.event(rid, WAIT, 'Явитесь с оригиналами · ' + clean(data['note']))
         elif action == 'correct':
             require(officer and status in (REVIEW, WAIT))
-            reason = clean(data['note'])
-            selected = data.get('targets')
-            require(isinstance(selected, list) and selected and all(type(i) is int for i in selected),
-                    'Отметьте документы, которые нужно заменить')
-            available = {d['id'] for d in self.rows('SELECT id FROM document WHERE rev=?', rid)}
-            require(set(selected) <= available and len(set(selected)) == len(selected), 'Проверьте список документов')
-            if status == WAIT:
-                require(data.get('present') is True, 'Подтвердите явку')
-                self.insert('INSERT INTO visit(rev,officer,matches,note,created) VALUES (?,?,0,?,?)',
-                            rid, actor, reason, now())
-            request = self.insert('INSERT INTO correction(rev,reason,officer) VALUES (?,?,?)', rid, reason, actor)
-            self.db.executemany('INSERT INTO correction_target(request,doc) VALUES (?,?)',
-                                [(request, doc) for doc in selected])
-            self.event(rid, FIX, f'Запрос № {request} · {reason}')
+            self._request_correction(rid, status, data)
         elif action == 'register':
             require(officer and status == WAIT and data.get('present') is True and data.get('matches') is True,
                     'Подтвердите явку и соответствие оригиналов')
@@ -196,7 +270,14 @@ class Service:
             rev['docs'] = self.rows('SELECT id,holder,kind,number,filename FROM document WHERE rev=?', rid)
             rev['request'] = self.one('SELECT * FROM correction WHERE rev=?', rid)
             if rev['request']:
-                rev['request']['targets'] = self.targets(rev['request']['id'])
+                request = rev['request']
+                request['targets'] = self.targets(request['id'])
+                request['requirements'] = self.requirements(request['id'])
+                options = self.options(rid)
+                labels = {**options['fields'], **options['extras']}
+                request['labels'] = [labels[code] for code in request['requirements']]
+        if self.user['officer'] and case['status'] in (REVIEW, WAIT):
+            case['options'] = self.options(case['revisions'][0]['id'])
         return case
 
     def state(self):
